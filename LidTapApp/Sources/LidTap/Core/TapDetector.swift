@@ -2,8 +2,8 @@ import CoreGraphics
 import Foundation
 
 struct DetectorSettings: Codable, Equatable {
-    var k: Double = 6            // trigger at k x idle gyro noise ...
-    var minThreshold: Double = 1 // ... but never below this many deg/s
+    var k: Double = 6            // trigger at k x resting noise
+    var minThreshold: Double = 1 // minimum gyro trigger, also scales the impact trigger
     var refractory: Double = 0.5   // people wait for the wobble to settle before the next tap
     var gateSeconds: Double = 0.3
     var gating: Bool = true
@@ -38,6 +38,9 @@ struct TapEvent {
     /// Strongest twist (deg/s) in the 300 ms before the tap. A deliberate tap starts from a still screen;
     /// typing and a lid still wobbling from the last tap do not.
     var preMotion: Double = 0
+    /// Peak acceleration in the impact band, and combined tap strength.
+    var impact: Double { TapStrength.impact(a) }
+    var strength: Double { TapStrength.strength(twist: peakG, impact: impact) }
 }
 
 struct DetectorStatus {
@@ -45,6 +48,35 @@ struct DetectorStatus {
     var accelRate: Double = 0
     var noise: Double = 0
     var threshold: Double = 0
+    var impactNoise: Double = 0
+    var impactThreshold: Double = 0
+}
+
+/// Lower quartile of the last 3.2 seconds of 100 ms RMS blocks.
+/// Brief knocks or typing do not indefinitely inflate the trigger, but sustained
+/// background motion replaces the quieter history and raises it.
+private struct NoiseFloor {
+    private static let blockSize = 80, historySize = 32
+    private var sum = 0.0, count = 0
+    private var blocks: [Double] = []
+    private var next = 0
+    private(set) var level = 0.0
+
+    mutating func add(_ squared: Double) {
+        sum += squared
+        count += 1
+        guard count == Self.blockSize else { return }
+        let rms = (sum / Double(count)).squareRoot()
+        sum = 0
+        count = 0
+        if blocks.count < Self.historySize {
+            blocks.append(rms)
+        } else {
+            blocks[next] = rms
+            next = (next + 1) % Self.historySize
+        }
+        level = percentile(blocks, 25)
+    }
 }
 
 struct ScopeSnapshot {
@@ -135,12 +167,14 @@ private struct Ring3 {
     }
 }
 
-/// Finds taps in the gyroscope stream.
+/// Finds taps in the gyroscope and accelerometer streams.
 ///
-/// A lid tap twists the machine about the hinge, so the high-passed gyro magnitude is the trigger:
-/// it fires above max(floor, k x idle noise), then waits for the rest of the tap and cuts a window.
+/// Either high-passed gyro twist or high-frequency acceleration can trigger a tap window.
 final class TapDetector {
     static let fs = 800.0
+    /// At the default gyro floor, the impact trigger floor is 2 milli-g.
+    static let impactFloorPerTwist = 0.002
+    private static let maxStreamGap = 0.05
     static let pre = 0.03, post = 0.17
     static let n = 160, trig = 24
 
@@ -155,12 +189,15 @@ final class TapDetector {
     }
 
     private var hpGyro = HighPass3(), hpAccel = HighPass3()
+    private var impactFilter = ImpactFilter()
     private var gyro = Ring3(capacity: 4096), accel = Ring3(capacity: 4096)
-    private var noiseMS: Double?
-    private var warmSum = 0.0, warmCount = 0
+    private var gyroFloor = NoiseFloor(), impactFloor = NoiseFloor()
     private var threshold = 1.0
+    private var impactThreshold = TapDetector.impactFloorPerTwist
     private var warmUntil: Double?
-    private var refractoryUntil = 0.0, quietUntil = 0.0, lastAbove = -Double.infinity
+    private var refractoryUntil = 0.0, lastAbove = -Double.infinity
+    private var lastGyro = -Double.infinity, lastAccel = -Double.infinity
+    private var scopeImpact = 0.0
     private var pending: [Double] = []
     private var lidHistory: [(Double, Int)] = []
     private var gyroCount = 0, accelCount = 0, rateStart: Double?
@@ -177,17 +214,47 @@ final class TapDetector {
         switch kind {
         case .accel:
             accelCount += 1
+            if time - lastAccel >= Self.maxStreamGap {
+                // The device may have moved while offline. Prime from the new gravity vector
+                // instead of interpreting its difference from the old vector as an impact.
+                hpAccel = HighPass3()
+                impactFilter = ImpactFilter()
+                impactFloor = NoiseFloor()
+                restartAfterGap(time: time)
+            }
+            lastAccel = time
             accel.append(time, hpAccel(value))
+            let impact = impactFilter(value)
+            let magnitude = (impact * impact).sum().squareRoot()
+            impactFloor.add(magnitude * magnitude)
+            impactThreshold = max(1e-9, _settings.minThreshold * Self.impactFloorPerTwist, _settings.k * impactFloor.level)
+            status.impactNoise = impactFloor.level
+            status.impactThreshold = impactThreshold
+            scopeImpact = max(scopeImpact, magnitude / impactThreshold)
+            // A stalled gyro cannot complete a valid window. Do not queue old impacts.
+            if time - lastGyro < Self.maxStreamGap { trigger(time: time, above: magnitude > impactThreshold) }
         case .gyro:
             gyroCount += 1
+            if time - lastGyro >= Self.maxStreamGap {
+                hpGyro = HighPass3()
+                gyroFloor = NoiseFloor()
+                restartAfterGap(time: time)
+            }
+            lastGyro = time
             let h = hpGyro(value)
             gyro.append(time, h)
             let mag = (h * h).sum().squareRoot()
-            detect(time: time, mag: mag)
+            gyroFloor.add(mag * mag)
+            threshold = max(_settings.minThreshold, _settings.k * gyroFloor.level)
+            status.noise = gyroFloor.level
+            status.threshold = threshold
+            if time - lastAccel < Self.maxStreamGap { trigger(time: time, above: mag > threshold) }
             decimate += 1
             if decimate >= 2 {
                 decimate = 0
-                scopeMag[scope.head] = mag
+                // Scale impact to the gyro trigger line for the combined trigger display.
+                scopeMag[scope.head] = max(mag, scopeImpact * threshold)
+                scopeImpact = 0
                 scope.append(time, h)
             }
             if gyroCount % 40 == 0, let angle = lidAngle() {
@@ -196,7 +263,8 @@ final class TapDetector {
             }
             while let first = pending.first, time >= first + Self.post {
                 pending.removeFirst()
-                finished.append(finish(t0: first))
+                // A gap in gyro reports invalidates the window; do not act on old impacts.
+                if time - first <= 0.5 && time - lastAccel < Self.maxStreamGap { finished.append(finish(t0: first)) }
             }
         }
         if let start = rateStart {
@@ -214,29 +282,21 @@ final class TapDetector {
         for event in finished { onTap?(event) }
     }
 
-    private func detect(time t: Double, mag: Double) {
+    /// Discard partial windows and allow both resting levels to settle after a stream resumes.
+    private func restartAfterGap(time: Double) {
+        pending.removeAll()
+        warmUntil = max(warmUntil ?? 0, time + 1)
+        lastAbove = -Double.infinity
+        scopeImpact = 0
+    }
+
+    private func trigger(time t: Double, above: Bool) {
         if warmUntil == nil { warmUntil = t + 1 }
-        // Noise floor: averaged over the 1 s warm-up, then a slow (~2 s) average outside taps. Each update is
-        // clipped at 4x the current level so a tap can't inflate it, yet it still rises on a genuinely noisy
-        // surface (an estimate that only updated below the trigger could get stuck under it forever).
-        if t < warmUntil! {
-            warmSum += mag * mag
-            warmCount += 1
-            noiseMS = warmSum / Double(warmCount)
-        } else if t >= quietUntil, let ms = noiseMS {
-            let clip = 16 * max(ms, 1e-6)
-            noiseMS = ms + (min(mag * mag, clip) - ms) / (2 * Self.fs)
-        }
-        let noise = (noiseMS ?? 0).squareRoot()
-        threshold = max(_settings.minThreshold, _settings.k * noise)
-        status.noise = noise
-        status.threshold = threshold
-        guard mag > threshold else { return }
-        // Re-arm only after the dead time AND 80 ms below the trigger, so one ringing tap can't fire twice.
+        guard above else { return }
+        // Re-arm only after dead time AND 80 ms below both triggers.
         if t >= warmUntil!, t >= refractoryUntil, t - lastAbove > 0.08 {
             pending.append(t)
             refractoryUntil = t + _settings.refractory
-            quietUntil = t + 0.5
         }
         lastAbove = t
     }
@@ -249,23 +309,37 @@ final class TapDetector {
         eventID += 1
         recentTaps.append(t0)
         if recentTaps.count > 30 { recentTaps.removeFirst() }
-        let gated = gate(t0: t0)
+        let gated = gate(t0: t0, a: a)
         return TapEvent(id: eventID, time: t0, date: Date(), g: g, a: a,
                         peakG: g.map(norm).max() ?? 0, peakA: a.map(norm).max() ?? 0,
                         lid: lidAngle(), threshold: threshold, noise: status.noise, gated: gated?.reason, gateDetail: gated?.detail,
                         preMotion: gyro.maxMagnitude(from: t0 - 0.33, to: t0 - 0.03))
     }
 
-    /// Lid movement only: keyboard, click and scroll filtering happens in AppModel, which has the full input
-    /// history and knows whether LidTap is calibrating.
-    private func gate(t0: Double) -> (reason: String, detail: String)? {
+    /// Motion without impact and lid movement; AppModel handles keyboard and pointer input.
+    private func gate(t0: Double, a: [[Double]]) -> (reason: String, detail: String)? {
         guard _settings.gating else { return nil }
+        // Require current accelerometer data before using its absence as evidence.
+        if lastAccel >= t0 + Self.post - 0.05 {
+            let impact = TapStrength.impact(a), needed = max(0.001, 3 * impactFloor.level)
+            if impact < needed {
+                return ("not a tap", String(format: "twist without an impact (%.1f mg, need %.1f)", impact * 1000, needed * 1000))
+            }
+        }
         let angles = lidHistory.filter { $0.0 >= t0 - 0.5 }.map(\.1)
         if let lo = angles.min(), let hi = angles.max(), hi - lo >= 2 { return ("lid moved", "lid angle \(lo)° to \(hi)°") }
         return nil
     }
 
-    func currentStatus() -> DetectorStatus { lock.withLock { status } }
+    func currentStatus(now: Double = MachClock.now()) -> DetectorStatus {
+        lock.withLock {
+            var current = status
+            // Rates update on sample arrival, so explicitly expire them on a stalled stream.
+            if now - lastGyro > 2 { current.gyroRate = 0 }
+            if now - lastAccel > 2 { current.accelRate = 0 }
+            return current
+        }
+    }
 
     func scopeSnapshot(seconds: Double) -> ScopeSnapshot {
         lock.withLock {

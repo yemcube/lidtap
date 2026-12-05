@@ -9,6 +9,8 @@ final class StreamSim {
     var lid = 120
     private var rng = SplitMix64(seed: 7)
     let gyroNoise: Double
+    /// Scale only the gyro to simulate a heavier machine without changing the impact.
+    var twistScale = 1.0
 
     init(start: Double = 1000, gyroNoise: Double = 0.1, settings: DetectorSettings = { var s = DetectorSettings(); s.gating = false; return s }()) {
         t = start
@@ -25,7 +27,7 @@ final class StreamSim {
 
     /// Undoes the detector's 5 Hz high-pass so a recorded (already high-passed) window can be injected as raw
     /// sensor data: y[n] = a(y[n-1] + x[n] - x[n-1])  =>  x[n] = x[n-1] + y[n]/a - y[n-1].
-    /// After the window the offset ramps back to zero over 0.4 s (slow enough to stay below any trigger).
+    /// Return to zero over 0.4 s with smooth endpoints, avoiding a synthetic threshold crossing at the ramp edge.
     static func unHighPass(_ y: [[Double]]) -> [SIMD3<Double>] {
         let rc = 1 / (2 * Double.pi * 5.0), a = rc / (rc + 1 / TapDetector.fs)
         var x = SIMD3<Double>.zero, prev = SIMD3<Double>.zero
@@ -37,7 +39,7 @@ final class StreamSim {
             out.append(x)
         }
         let ramp = Int(0.4 * TapDetector.fs)
-        for i in 1...ramp { out.append(x * (1 - Double(i) / Double(ramp))) }
+        for i in 1...ramp { out.append(x * (0.5 + 0.5 * cos(Double.pi * Double(i) / Double(ramp)))) }
         return out
     }
 
@@ -53,12 +55,25 @@ final class StreamSim {
             for (j, tap) in taps.enumerated() {
                 let k = Int(((ti - start) - tap.at) * TapDetector.fs + 0.5) + TapDetector.trig
                 if k >= 0 && k < raw[j].0.count {
-                    g += raw[j].0[k] * tap.gain
+                    g += raw[j].0[k] * tap.gain * twistScale
                     a += raw[j].1[k] * tap.gain
                 }
             }
             det.process(.accel, time: ti, value: a)
             det.process(.gyro, time: ti + 0.0001, value: g)
+        }
+        t = start + Double(n) / TapDetector.fs
+    }
+
+    func feed(seconds: Double, motion: (Double) -> (SIMD3<Double>, SIMD3<Double>)) {
+        let n = Int(seconds * TapDetector.fs), start = t
+        for i in 0..<n {
+            let ti = start + Double(i) / TapDetector.fs
+            let (gyro, accel) = motion(ti - start)
+            let noiseG = SIMD3(gauss(), gauss(), gauss()) * gyroNoise
+            let noiseA = SIMD3(gauss(), gauss(), gauss()) * 0.0003
+            det.process(.accel, time: ti, value: SIMD3(0, 0, -1) + noiseA + accel)
+            det.process(.gyro, time: ti + 0.0001, value: noiseG + gyro)
         }
         t = start + Double(n) / TapDetector.fs
     }
@@ -81,7 +96,7 @@ func detectorTests() {
     T.run("30 s of idle noise produces no taps") {
         let sim = StreamSim()
         sim.feed(seconds: 30)
-        let st = sim.det.currentStatus()
+        let st = sim.det.currentStatus(now: sim.t)
         T.note(String(format: "noise estimate %.3f °/s, trigger %.2f °/s, rate %.0f Hz", st.noise, st.threshold, st.gyroRate))
         T.expect(sim.events.isEmpty, "\(sim.events.count) false taps in idle noise")
         T.expect(abs(st.gyroRate - 800) < 5, "rate \(st.gyroRate)")
@@ -142,10 +157,145 @@ func detectorTests() {
     T.run("threshold adapts to a noisy surface (k × noise)") {
         let sim = StreamSim(gyroNoise: 0.6)
         sim.feed(seconds: 10)
-        let st = sim.det.currentStatus()
+        let st = sim.det.currentStatus(now: sim.t)
         T.note(String(format: "noisy surface: noise %.2f, trigger %.2f °/s, false taps %d", st.noise, st.threshold, sim.events.count))
         T.expect(st.threshold > 3, "threshold did not rise (\(st.threshold))")
         T.expect(sim.events.count <= 1, "\(sim.events.count) false taps on a noisy surface")
+    }
+
+    T.run("light impacts are detected even when their gyro signal is weak") {
+        let sim = StreamSim()
+        sim.twistScale = 0.25
+        sim.feed(seconds: 2)
+        for s in ds.samples { sim.feed(seconds: 1, taps: [(0.3, s, 0.35)]) }
+        T.expect(sim.events.count >= ds.samples.count - 2 && sim.events.count <= ds.samples.count,
+                 "felt \(sim.events.count) of \(ds.samples.count) synthetic light taps")
+    }
+
+    T.run("noise floor recovers quickly after a short motion burst") {
+        let sim = StreamSim()
+        sim.feed(seconds: 4)
+        let before = sim.det.currentStatus(now: sim.t).threshold
+        sim.feed(seconds: 2) { t in (SIMD3(6 * sin(2 * .pi * 3 * t), 2 * sin(2 * .pi * 4.3 * t), 0), .zero) }
+        sim.feed(seconds: 0.6)
+        let after = sim.det.currentStatus(now: sim.t).threshold
+        T.expect(after < 1.5 * before, "threshold remained at \(after), versus \(before) at rest")
+    }
+
+    T.run("noise floor rises when motion continues") {
+        let sim = StreamSim(settings: DetectorSettings())
+        sim.feed(seconds: 3)
+        sim.feed(seconds: 6) { t in (SIMD3(1.5 * sin(2 * .pi * 2.2 * t), sin(2 * .pi * 3.1 * t), 0), .zero) }
+        T.expect(sim.det.currentStatus(now: sim.t).noise > 0.5, "resting noise did not follow sustained motion")
+        T.expect(sim.events.filter { $0.gated == nil }.isEmpty, "slow sway was treated as a tap")
+    }
+
+    T.run("a slow twist without an impact is gated") {
+        let sim = StreamSim(settings: DetectorSettings())
+        sim.feed(seconds: 3)
+        sim.feed(seconds: 1) { t in t < 0.25 ? (SIMD3(4 * sin(.pi * t / 0.25), 0, 0), .zero) : (.zero, .zero) }
+        T.expect(!sim.events.isEmpty && sim.events.allSatisfy { $0.gated != nil },
+                 "slow motion was not gated: \(sim.events.map { $0.gated ?? "tap" })")
+    }
+
+    T.run("stale impacts cannot fire when a stalled gyro resumes") {
+        for gap in [0.25, 1.1] {
+            let sim = StreamSim()
+            sim.feed(seconds: 2)
+            let start = sim.t
+            // Impact just before the gyro stops, then only accelerometer reports.
+            sim.det.process(.accel, time: start, value: SIMD3(0.02, 0, -1))
+            for i in 1..<Int(gap * TapDetector.fs) {
+                let t = start + Double(i) / TapDetector.fs
+                sim.det.process(.accel, time: t, value: SIMD3(0, 0, -1))
+            }
+            sim.det.process(.gyro, time: start + gap, value: .zero)
+            sim.t = start + gap + 0.002
+            sim.feed(seconds: 1)
+            T.expect(sim.events.isEmpty, "stale impact produced \(sim.events.count) events after a \(gap)s gyro gap")
+        }
+    }
+
+    T.run("a stalled accelerometer cannot produce incomplete gyro tap windows") {
+        do {
+            let sim = StreamSim()
+            sim.feed(seconds: 2)
+            let start = sim.t
+            // Send a large gyro spike while the accelerometer has already been silent for 0.12 s.
+            for i in 0..<Int(0.5 * TapDetector.fs) {
+                let t = start + Double(i) / TapDetector.fs
+                sim.det.process(.gyro, time: t, value: SIMD3(i == 96 ? 10 : 0, 0, 0))
+            }
+            sim.t = start + 0.5
+            sim.feed(seconds: 0.5)
+            T.expect(sim.events.isEmpty, "gyro triggered without a current accelerometer sample")
+        }
+        for gap in [0.10, 0.30] {
+            let sim = StreamSim()
+            sim.feed(seconds: 2)
+            let start = sim.t
+            // The gyro triggers while both streams are fresh; the accelerometer then stalls.
+            sim.det.process(.gyro, time: start + 0.0001, value: SIMD3(10, 0, 0))
+            for i in 1..<Int(gap * TapDetector.fs) {
+                sim.det.process(.gyro, time: start + Double(i) / TapDetector.fs, value: .zero)
+            }
+            // Cover both recovery before the window finishes, and no recovery until afterward.
+            sim.t = start + gap
+            sim.feed(seconds: 0.5)
+            T.expect(sim.events.isEmpty, "an incomplete window fired across a \(gap)s accelerometer gap")
+        }
+    }
+
+    T.run("sensor recovery re-primes filters before detecting again") {
+        for dropped in [IMUReader.Kind.accel, .gyro] {
+            let sim = StreamSim()
+            sim.feed(seconds: 2)
+            let start = sim.t
+            for i in 0..<Int(TapDetector.fs) {
+                let t = start + Double(i) / TapDetector.fs
+                if dropped == .gyro { sim.det.process(.accel, time: t, value: SIMD3(0, 0, -1)) }
+                else { sim.det.process(.gyro, time: t + 0.0001, value: .zero) }
+            }
+            let accel = dropped == .accel ? SIMD3<Double>(0, -1, 0) : SIMD3<Double>(0, 0, -1)
+            let gyro = dropped == .gyro ? SIMD3<Double>(6, 0, 0) : .zero
+            let resumed = start + 1
+            for i in 0..<Int(2 * TapDetector.fs) {
+                let t = resumed + Double(i) / TapDetector.fs
+                sim.det.process(.accel, time: t, value: accel)
+                sim.det.process(.gyro, time: t + 0.0001, value: gyro)
+            }
+            T.expect(sim.events.isEmpty, "\(dropped) recovery generated \(sim.events.count) false events")
+            for i in 0..<Int(TapDetector.fs) {
+                let t = resumed + 2 + Double(i) / TapDetector.fs
+                let impact = i == 200 ? SIMD3<Double>(0.012, 0, 0) : .zero
+                sim.det.process(.accel, time: t, value: accel + impact)
+                sim.det.process(.gyro, time: t + 0.0001, value: gyro)
+            }
+            T.expect(sim.events.count == 1, "\(dropped) did not detect a later impact after warm-up")
+        }
+    }
+
+    T.run("stalled sensor rates expire independently") {
+        let sim = StreamSim()
+        sim.feed(seconds: 2)
+        let live = sim.det.currentStatus(now: sim.t)
+        T.expect(live.gyroRate > 700 && live.accelRate > 700, "live rates \(live.gyroRate), \(live.accelRate)")
+        let stalled = sim.det.currentStatus(now: sim.t + 3)
+        T.expect(stalled.gyroRate == 0 && stalled.accelRate == 0, "fully stalled rates \(stalled.gyroRate), \(stalled.accelRate)")
+        sim.det.process(.accel, time: sim.t + 3, value: SIMD3(0, 0, -1))
+        let partial = sim.det.currentStatus(now: sim.t + 3)
+        T.expect(partial.gyroRate == 0 && partial.accelRate > 0, "partly stalled rates \(partial.gyroRate), \(partial.accelRate)")
+    }
+
+    T.run("tap strength includes impacts and accounts for the weakest zone") {
+        let constant = Array(repeating: [0.0, 0.0, -1.0], count: TapDetector.n)
+        var impact = constant
+        impact[40][0] = 0.012
+        T.expect(TapStrength.impact(constant) < 1e-9, "gravity alone produced an impact")
+        T.expect(TapStrength.impact(impact) > 0.005, "the accelerometer impact was missed")
+        T.expect(abs(TapStrength.strength(twist: 0.7, impact: 0.0084) - 2.8) < 1e-9, "impact strength was not used")
+        let limit = TapStrength.learned(byZone: ["z0": [8, 9, 10], "z1": [1.8, 2.1, 2.4]])
+        T.expect(abs(limit - 1.4) < 1e-9, "strong zone masked weak-zone strength: \(limit)")
     }
 
     T.run("lid movement gates the tap") {

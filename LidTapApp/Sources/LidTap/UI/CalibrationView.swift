@@ -123,22 +123,23 @@ private struct TapStage: View {
 
     private var hud: some View {
         HStack(spacing: 14) {
-            Image(systemName: "scope").font(.headline).foregroundStyle(.secondary)
+            Image(systemName: "scope").font(.headline).foregroundStyle(Color.white.opacity(0.7))
             VStack(alignment: .leading, spacing: 5) {
                 Text(ignoredText ?? "Calibrating \(cal.grid.title)")
                     .font(.callout.weight(.semibold))
-                    .foregroundStyle(ignoredText == nil ? Color.primary : Color.orange)
+                    .foregroundStyle(ignoredText == nil ? Color.white : Color.orange)
                     .contentTransition(.opacity)
                 ProgressView(value: Double(cal.position), total: Double(max(cal.sequence.count, 1)))
                     .progressViewStyle(.linear)
                     .frame(width: 200)
             }
             Text("\(cal.position) of \(cal.sequence.count)")
-                .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                .font(.callout).monospacedDigit().foregroundStyle(Color.white.opacity(0.7))
                 .contentTransition(.numericText())
                 .animation(DS.Motion.feedback, value: cal.position)
             Divider().frame(height: 24)
-            StrengthMeter(strength: cal.lastStrength, minimum: app.minTapStrength, id: cal.strengthID)
+            StrengthMeter(strength: cal.lastStrength, minimum: app.minTapStrength, id: cal.strengthID,
+                          automatic: app.config.autoTapStrength)
             Divider().frame(height: 24)
             Button { app.undoLastCalibrationTap() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
                 .disabled(cal.position == 0)
@@ -229,11 +230,12 @@ private struct StrengthMeter: View {
     let strength: Double?
     let minimum: Double
     let id: Int
+    let automatic: Bool
 
     private var scaleMax: Double { minimum * 4 }
 
     private var verdict: (String, Color) {
-        guard let s = strength else { return ("Tap strength", .secondary) }
+        guard let s = strength else { return ("Tap strength", .white.opacity(0.7)) }
         if s < minimum { return ("A little crisper", .orange) }
         if s > AppModel.gentlerAbove { return ("Gentler is fine", .yellow) }
         return ("Good tap", .green)
@@ -258,7 +260,10 @@ private struct StrengthMeter: View {
         }
         .animation(DS.Motion.feedback, value: id)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(strength.map { String(format: "%@, %.1f degrees per second", verdict.0, $0) } ?? "Tap strength")
+        .accessibilityLabel(strength.map {
+            automatic ? String(format: "%@, strength %.1f", verdict.0, $0)
+                      : String(format: "%@, twist %.1f degrees per second", verdict.0, $0)
+        } ?? "Tap strength")
     }
 }
 
@@ -281,11 +286,11 @@ private struct NoisePromptStage: View {
 
     var body: some View {
         StagePanel {
-            Image(systemName: "checkmark.circle").font(.system(size: 40, weight: .light)).foregroundStyle(.green)
+            Image(systemName: "checkmark.circle").font(.system(size: 40, weight: .light)).foregroundStyle(Color(red: 0.25, green: 0.85, blue: 0.45))
                 .symbolEffect(.bounce, value: true)
-            Text("All \(cal.grid.count) zones recorded").font(.title.weight(.semibold))
+            Text("All \(cal.grid.count) zones recorded").font(.title.weight(.semibold)).foregroundStyle(.white)
             Text("Recommended: show LidTap what isn't a tap, so it learns to ignore it. For 20 seconds, type a sentence, click the trackpad, knock the desk and nudge the lid. Just don't tap the screen.")
-                .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.body).foregroundStyle(Color.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 Button("Skip") { app.finishCalibration() }
                     .controlSize(.large)
@@ -308,15 +313,16 @@ private struct NoiseStage: View {
                 VStack(spacing: 14) {
                     Text("\(Int(left.rounded(.up)))")
                         .font(.system(size: 64, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .foregroundStyle(.white)
                         .contentTransition(.numericText(countsDown: true))
                         .animation(DS.Motion.feedback, value: Int(left.rounded(.up)))
                     ProgressView(value: 20 - left, total: 20).progressViewStyle(.linear).frame(width: 260)
                 }
             }
-            Text("Recording what isn't a tap").font(.title2.weight(.semibold))
+            Text("Recording what isn't a tap").font(.title2.weight(.semibold)).foregroundStyle(.white)
             Text("Type, click the trackpad, knock the desk, adjust the lid. Anything except tapping the screen.")
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text("\(app.count(for: noiseLabel)) bumps so far").font(.callout).monospacedDigit().foregroundStyle(.tertiary)
+                .foregroundStyle(Color.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
+            Text("\(app.count(for: noiseLabel)) bumps so far").font(.callout).monospacedDigit().foregroundStyle(Color.white.opacity(0.55))
         }
     }
 }
@@ -327,9 +333,9 @@ private struct TrainingStage: View {
     var body: some View {
         StagePanel {
             ProgressView().controlSize(.large)
-            Text("Learning your taps").font(.title2.weight(.semibold))
+            Text("Learning your taps").font(.title2.weight(.semibold)).foregroundStyle(.white)
             Text("Checking \(app.dataset.samples.count) recorded taps against each other, so the accuracy you see is honest.")
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(Color.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -339,22 +345,22 @@ private struct DoneStage: View {
 
     var body: some View {
         VStack(spacing: 22) {
-            if let report = app.report, let kind = app.activeKind {
-                let acc = report.accuracy(kind) ?? 0
+            if let report = app.report, let kind = app.activeKind, let acc = report.accuracy(kind) {
                 VStack(spacing: 6) {
-                    Text("\(Int((acc * 100).rounded()))% of taps land in the right zone")
+                    Text("\(Int((acc * 100).rounded()))% of recorded taps matched their zone in validation")
                         .font(.largeTitle.weight(.semibold))
+                        .foregroundStyle(.white)
                     Text(summary(report, kind))
-                        .font(.title3).foregroundStyle(.secondary)
+                        .font(.title3).foregroundStyle(Color.white.opacity(0.7))
                 }
                 DisplayMap(grid: report.grid, action: app.action(for:), style: .large, reliability: report.zoneReliability)
                     .frame(width: 520)
                 Text(advice(report))
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(Color.white.opacity(0.7))
                     .frame(maxWidth: 520)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("Not enough taps to learn from yet").font(.title.weight(.semibold))
+                Text("Not enough taps to evaluate yet").font(.title.weight(.semibold)).foregroundStyle(.white)
             }
             HStack(spacing: 10) {
                 Button("Add More Taps") { app.startCalibration(perZone: app.usableCount(for: zoneLabel(0)) + 5) }
@@ -370,7 +376,7 @@ private struct DoneStage: View {
 
     private func summary(_ r: ModelReport, _ kind: ModelKind) -> String {
         let parts = r.layouts.filter { $0 != Layouts.full }.compactMap { l in r.accuracy(kind, l).map { "\(l.lowercased()) \(Int(($0 * 100).rounded()))%" } }
-        return "\(r.sampleCount) taps on \(r.grid.title)" + (parts.isEmpty ? "" : " · " + parts.joined(separator: " · "))
+        return "\(app.dataset.zoneTapCount - app.softTapCount) taps on \(r.grid.title)" + (parts.isEmpty ? "" : " · " + parts.joined(separator: " · "))
     }
 
     private func advice(_ r: ModelReport) -> String {

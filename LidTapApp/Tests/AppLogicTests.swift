@@ -41,6 +41,82 @@ func appLogicTests() {
     T.suite = "App logic"
     print("\n▶ App logic")
 
+    T.run("an impact with little twist advances calibration") {
+        let h = AppHarness(name: "impact-calibration", dataset: nil)
+        h.app.startCalibration(perZone: 1, block: 1)
+        var accel = Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n)
+        accel[35][2] = 0.012 // crisp impact, while the base barely twists
+        let gyro = Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n)
+        let ev = TapEvent(id: 1, time: MachClock.now(), date: Date(), g: gyro, a: accel,
+                          peakG: 0.35, peakA: 0.012, lid: nil, threshold: 1, noise: 0.1, gated: nil)
+        h.app.handle(ev)
+        T.expect(h.app.calibration?.position == 1, "calibration missed a clear impact with a weak gyro signal")
+        T.expect(h.app.dataset.samples.count == 1 && h.app.softTapCount == 0, "the impact was not usable for training")
+        h.app.endCalibration()
+    }
+
+    T.run("manual strength retains its gyro threshold for strong impacts") {
+        // Simulate a setting saved before impact-based strength was introduced.
+        let config = try! JSONDecoder().decode(AppConfig.self, from: Data(#"{"autoTapStrength":false,"minTapStrength":3.5}"#.utf8))
+        let h = AppHarness(name: "manual-gyro-strength", dataset: nil, config: config)
+        var accel = Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n)
+        accel[35][2] = 0.03
+        let gyro = Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n)
+        func event(_ id: Int, twist: Double = 0.35) -> TapEvent {
+            TapEvent(id: id, time: MachClock.now(), date: Date(), g: gyro, a: accel,
+                     peakG: twist, peakA: 0.03, lid: nil, threshold: 1, noise: 0.1, gated: nil)
+        }
+        T.expect(event(1).strength > 3.5, "test impact did not exceed the combined threshold")
+        h.app.handle(event(1))
+        T.expect(h.app.lastRecord?.outcome == .rejected && h.performed.isEmpty, "manual mode accepted a live impact with weak twist")
+        T.expect(h.app.lastRecord?.strength == 0.35 && h.app.lastRecord?.detail.contains("°/s") == true,
+                 "manual diagnostics did not describe gyro strength")
+
+        h.app.startCalibration(perZone: 1, block: 1)
+        let target = h.app.calibration!.target!
+        h.app.handle(event(2))
+        T.expect(h.app.calibration?.position == 0 && h.app.calibration?.lastStrength == 0.35,
+                 "manual calibration accepted or mismeasured a weak gyro tap")
+        T.expect(h.app.usableCount(for: target) == 0 && h.app.softTapCount == 1,
+                 "manual training included an impact below the gyro threshold")
+
+        h.app.config.autoTapStrength = true
+        h.app.handle(event(3))
+        T.expect(h.app.calibration?.position == 1 && (h.app.calibration?.lastStrength ?? 0) > 3.5,
+                 "automatic calibration did not accept the strong impact")
+        T.expect(h.app.usableCount(for: target) == 2, "automatic training did not use the strong impacts")
+        h.app.config.autoTapStrength = false
+        let nextTarget = h.app.calibration!.target!
+        h.app.handle(event(4, twist: 4))
+        T.expect(h.app.calibration?.position == 2 && h.app.calibration?.lastStrength == 4,
+                 "manual calibration rejected a tap above the gyro threshold")
+        T.expect(h.app.usableCount(for: nextTarget) == 1, "manual training omitted the strong gyro tap")
+        h.app.endCalibration()
+    }
+
+    T.run("the weakest corner determines the learned strength limit") {
+        var source = T.loadDataset()
+        source.samples = Array(source.samples.prefix(6))
+        for i in source.samples.indices {
+            source.samples[i].label = i < 3 ? "z0" : "z1"
+            source.samples[i].peakG = i < 3 ? 6 : 1.4
+            source.samples[i].a = Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n)
+        }
+        let h = AppHarness(name: "weak-corner", dataset: source)
+        T.expect(h.app.minTapStrength <= 1.4, "strong zones raised the threshold above the weak corner")
+        T.expect(h.app.usableCount(for: "z1") == 3, "weak corner taps were excluded from training")
+    }
+
+    T.run("changing layout keeps all disabled actions disabled") {
+        var config = AppConfig()
+        config.actions = Dictionary(uniqueKeysWithValues: (0..<4).map { (zoneLabel($0), ZoneAction()) })
+        let h = AppHarness(name: "disabled-layout-actions", dataset: nil, config: config)
+        h.app.startCalibration(grid: Grid(rows: 2, cols: 3), perZone: 1, block: 1)
+        T.expect(h.app.config.actions.count == 6 && h.app.config.actions.values.allSatisfy { $0.kind == .none },
+                 "changing layout enabled actions before the user chose them")
+        h.app.endCalibration()
+    }
+
     T.run("loads your data and trains the best model") {
         let h = AppHarness(name: "train")
         T.expect(h.app.dataset.samples.count == 60, "samples \(h.app.dataset.samples.count)")
@@ -147,12 +223,13 @@ func appLogicTests() {
         h.app.startCalibration(perZone: 18, block: 1)
         let n = h.app.dataset.samples.count
         let r = h.app.replayEvent(label: h.app.calibration!.target!)!
-        h.app.handle(TapEvent(id: r.id, time: r.time, date: r.date, g: r.g, a: r.a, peakG: 1.2, peakA: r.peakA, lid: r.lid,
+        let quietAccel = Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n)
+        h.app.handle(TapEvent(id: r.id, time: r.time, date: r.date, g: r.g, a: quietAccel, peakG: 1.2, peakA: 0, lid: r.lid,
                               threshold: 1, noise: 0.1, gated: nil))
         // Kept (unused) as evidence of how hard taps land on this Mac, but not counted.
         T.expect(h.app.calibration?.position == 0 && h.app.calibration?.flash == .ignored("too soft"), "a 1.2 °/s calibration tap was counted")
         T.expect(h.app.dataset.samples.count == n + 1 && h.app.softTapCount == 1, "soft tap not kept as unused evidence")
-        h.app.handle(TapEvent(id: r.id + 1, time: r.time, date: r.date, g: r.g, a: r.a, peakG: 4, peakA: r.peakA, lid: r.lid,
+        h.app.handle(TapEvent(id: r.id + 1, time: r.time, date: r.date, g: r.g, a: quietAccel, peakG: 4, peakA: 0, lid: r.lid,
                               threshold: 1, noise: 0.1, gated: nil))
         T.expect(h.app.calibration?.position == 1 && h.app.dataset.samples.count == n + 2, "a crisp calibration tap was not counted")
         h.app.endCalibration()
@@ -193,6 +270,7 @@ func appLogicTests() {
         for i in 0..<12 {
             var s = ds.samples[30 + i]
             s.id = 1000 + i; s.label = "z0"; s.peakG = 1.5
+            s.a = Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n)
             ds.samples.append(s)
         }
         let h = AppHarness(name: "strength", dataset: ds)
@@ -202,7 +280,8 @@ func appLogicTests() {
         T.expect((h.app.accuracy ?? 0) >= 0.9, "accuracy \(h.app.accuracy ?? 0) with soft taps excluded")
         let r = h.app.replayEvent(label: "z1")!
         h.performed.removeAll()
-        h.app.handle(TapEvent(id: r.id, time: r.time, date: r.date, g: r.g, a: r.a, peakG: 2.0, peakA: r.peakA, lid: r.lid,
+        h.app.handle(TapEvent(id: r.id, time: r.time, date: r.date, g: r.g,
+                              a: Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n), peakG: 2.0, peakA: 0, lid: r.lid,
                               threshold: 1, noise: 0.1, gated: nil))
         T.expect(h.performed.isEmpty && h.app.lastRecord?.outcome == .rejected, "a 2 °/s live tap acted")
         T.expect(h.app.minTapStrength == TapStrength.ceiling, "learned limit \(h.app.minTapStrength) on a Mac whose taps are 7 °/s")
@@ -219,11 +298,12 @@ func appLogicTests() {
     }
 
     T.run("16-inch MacBook Pro: weak screen taps calibrate, train and act") {
-        // The same taps, as a heavier Mac feels them: a quarter of the twist (median 1.8 °/s instead of 7).
+        // The same taps with a quarter of the twist and little impact, exercising the gyro-only strength path.
         var ds = T.loadDataset()
         for i in ds.samples.indices where ds.samples[i].label != noiseLabel {
             ds.samples[i].peakG *= 0.25
             ds.samples[i].g = ds.samples[i].g.map { $0.map { $0 * 0.25 } }
+            ds.samples[i].a = ds.samples[i].a.map { $0.map { $0 * 0.05 } }
         }
         let h = AppHarness(name: "big-mac", dataset: ds)
         T.expect(h.app.minTapStrength < 1.4 && h.app.softTapCount < 10, "limit \(h.app.minTapStrength), \(h.app.softTapCount) taps refused")
@@ -256,8 +336,9 @@ func appLogicTests() {
         var id = 5000
         @MainActor func tap(_ strength: Double) {
             id += 1
-            h.app.handle(TapEvent(id: id, time: MachClock.now(), date: Date(), g: template.g, a: template.a, peakG: strength,
-                                  peakA: template.peakA, lid: template.lid, threshold: 1, noise: 0.1, gated: nil))
+            h.app.handle(TapEvent(id: id, time: MachClock.now(), date: Date(), g: template.g,
+                                  a: Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n), peakG: strength,
+                                  peakA: 0, lid: template.lid, threshold: 1, noise: 0.1, gated: nil))
         }
         for x in [2.0, 2.2, 1.9, 2.1, 2.0, 2.3] { tap(x) }
         T.expect(h.app.calibration?.position == 6, "weak but steady taps refused: position \(h.app.calibration?.position ?? -1)")
@@ -289,17 +370,19 @@ func appLogicTests() {
         h.performed.removeAll()
         h.tap("z1")
         T.expect(h.performed.last?.kind == .volumeDown, "zone 2 did not turn the volume down: \(h.performed)")
-        T.expect(!Shortcuts.list().isEmpty || !FileManager.default.fileExists(atPath: Shortcuts.tool.path), "shortcuts list empty")
+        // A Mac may have the shortcuts tool installed without any shortcuts configured.
+        T.note("\(Shortcuts.list().count) shortcuts available")
     }
 
     T.run("strength coaching: calibration meter sees every tap, recorded or not") {
         let h = AppHarness(name: "meter")
         h.app.startCalibration(perZone: 18, block: 1)
         let r = h.app.replayEvent(label: h.app.calibration!.target!)!
-        h.app.handle(TapEvent(id: r.id, time: r.time, date: r.date, g: r.g, a: r.a, peakG: 2.2, peakA: r.peakA, lid: r.lid,
+        let quietAccel = Array(repeating: [0.0, 0.0, 0.0], count: TapDetector.n)
+        h.app.handle(TapEvent(id: r.id, time: r.time, date: r.date, g: r.g, a: quietAccel, peakG: 2.2, peakA: 0, lid: r.lid,
                               threshold: 1, noise: 0.1, gated: nil))
         T.expect(h.app.calibration?.lastStrength == 2.2 && h.app.calibration?.strengthID == 1, "meter missed a soft tap")
-        h.app.handle(TapEvent(id: r.id + 1, time: r.time, date: r.date, g: r.g, a: r.a, peakG: 6.5, peakA: r.peakA, lid: r.lid,
+        h.app.handle(TapEvent(id: r.id + 1, time: r.time, date: r.date, g: r.g, a: quietAccel, peakG: 6.5, peakA: 0, lid: r.lid,
                               threshold: 1, noise: 0.1, gated: nil))
         T.expect(h.app.calibration?.lastStrength == 6.5 && h.app.calibration?.position == 1, "meter or progress wrong after a crisp tap")
         h.app.endCalibration()

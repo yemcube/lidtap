@@ -38,8 +38,8 @@ you choose which.
 The default 2×2 layout: top-left **Desktop Left**, top-right **Desktop Right**, bottom-left
 **Play / Pause**, bottom-right **Privacy Guard**.
 
-LidTap ignores the bumps that aren't taps: typing, clicking, scrolling, moving the pointer, moving the
-lid, and knocks on the desk.
+LidTap filters common non-tap motion such as typing, clicking, scrolling, moving the pointer and lid
+adjustments. Some desk bumps can still resemble taps, depending on the machine and calibration.
 
 ## Profiles: desk, lap, sofa
 
@@ -84,8 +84,9 @@ General. On 1.0.1 or earlier, download the new version once and replace the app 
   from your calibration taps. To set the limit by hand, turn off **Learn tap strength from my taps** in
   Settings → Detection.
 
-With crisp taps on a 2×2 grid, LidTap read 95% of taps correctly in our testing. Taps it isn't sure
-about are ignored rather than guessed.
+The original prototype classified 95% of 60 recorded taps correctly in cross-validation on one Mac in
+one session. Results vary by machine, surface, lid angle and calibration. Taps it isn't sure about
+are ignored rather than guessed.
 
 ## Which Macs work
 
@@ -117,7 +118,7 @@ LidTap is not affiliated with or endorsed by Apple.
 |---|---|
 | [`LidTapApp/`](LidTapApp) | The macOS menu bar app (Swift, SwiftUI) and its tests. Start with its [README](LidTapApp/README.md) |
 | [`lidtap/`](lidtap), [`PROTOTYPE.md`](PROTOTYPE.md) | The original Python prototype: a browser GUI with live sensor traces, calibration and model comparison |
-| [`LidTap.md`](LidTap.md) | How the detection and recognition work, end to end |
+| [`LidTap.md`](LidTap.md) | The original Python prototype's detection pipeline and research |
 | [`reports/`](reports), [`research_notes/`](research_notes) | The research behind the approach: sensor access, prior art, signal processing and ML |
 | [`tools/imu_probe.py`](tools/imu_probe.py) | A minimal probe that reads the motion and lid-angle sensors |
 
@@ -153,7 +154,9 @@ hardware-free tests: `python -m unittest tests.test_prototype` from the repo roo
 them only when you aren't using the Mac.
 
 **How it works, briefly:** the app reads the accelerometer and gyroscope through IOKit HID
-(`AppleSPUHIDDevice`, ~800 Hz), high-pass filters the gyro, and triggers on an adaptive threshold.
+(`AppleSPUHIDDevice`, ~800 Hz), and detects gyro twist or a high-frequency accelerometer impact
+against separate adaptive thresholds. The dual-sensor approach draws on [PR #7](https://github.com/yemcube/lidtap/pull/7)
+by [@DevM7mdAli](https://github.com/DevM7mdAli).
 Each tap becomes a 200 ms window and 70 features (shape, timing, axis ratios and a resampled template),
 classified by a k-nearest-neighbours, logistic-regression or nearest-centroid model, whichever
 cross-validates best on your own data. Taps far from anything it has learned, or below its confidence

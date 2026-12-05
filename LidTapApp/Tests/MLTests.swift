@@ -76,6 +76,61 @@ func mlTests() {
         T.expect(!r.learning.isEmpty && r.learning.last!.accuracy > r.learning.first!.accuracy - 0.05, "learning curve should rise")
     }
 
+    T.run("tap accuracy excludes noise while model selection still scores it") {
+        // The two selection criteria disagree on this deterministic dataset: kNN recognizes
+        // noise better overall, while centroid classifies more of the taps correctly.
+        var rng = SplitMix64(seed: 0)
+        var inputs: [[Double]] = [], expected: [String] = []
+        for label in ["z0", "z1", noiseLabel] {
+            let count = label == noiseLabel ? 20 : 8
+            for i in 0..<count {
+                let a = Double.random(in: -1...1, using: &rng), b = Double.random(in: -1...1, using: &rng)
+                if label == "z0" { inputs.append([a - 0.3, b]) }
+                else if label == "z1" { inputs.append([a + 0.3, b]) }
+                else { inputs.append([a * 0.8, b * 0.8 + (i % 2 == 0 ? -1.3 : 1.3)]) }
+                expected.append(label)
+            }
+        }
+        let report = Evaluator.evaluate(X: inputs, labels: expected, grid: Grid(rows: 2, cols: 2))
+        let taps = expected.indices.filter { expected[$0] != noiseLabel }
+        var allScores: [ModelKind: Double] = [:], tapScores: [ModelKind: Double] = [:]
+        for kind in ModelKind.allCases {
+            guard let predicted = Evaluator.crossValidate(kind, X: inputs, labels: expected),
+                  let displayed = report.accuracy(kind) else { return T.fail("missing cross-validation results") }
+            allScores[kind] = Double(expected.indices.filter { predicted[$0] == expected[$0] }.count) / Double(expected.count)
+            tapScores[kind] = Double(taps.filter { predicted[$0] == expected[$0] }.count) / Double(taps.count)
+            T.expect(abs(displayed - tapScores[kind]!) < 1e-9, "\(kind) reports \(displayed), expected tap accuracy \(tapScores[kind]!)")
+        }
+        let allBest = ModelKind.allCases.max { allScores[$0]! < allScores[$1]! }!
+        let tapsBest = ModelKind.allCases.max { tapScores[$0]! < tapScores[$1]! }!
+        T.expect(allBest != tapsBest && allScores[allBest]! > allScores[tapsBest]! && tapScores[tapsBest]! > tapScores[allBest]!,
+                 "fixture does not distinguish noise-aware and tap-only model selection")
+        T.expect(report.best == allBest, "model choice no longer includes noise examples")
+        guard let confusion = report.confusion, let noise = report.labels.firstIndex(of: noiseLabel) else { return T.fail("missing noise confusion row") }
+        T.expect(confusion[noise].reduce(0, +) == 20 && confusion.flatMap { $0 }.reduce(0, +) == 36,
+                 "confusion matrix did not retain the noise examples")
+    }
+
+    T.run("learning curve measures taps, not easy noise examples") {
+        let inputs = Array(repeating: [0.0, 0.0], count: 16) + Array(repeating: [100.0, 100.0], count: 20)
+        let expected = Array(repeating: "z0", count: 8) + Array(repeating: "z1", count: 8) + Array(repeating: noiseLabel, count: 20)
+        let curve = Evaluator.learningCurve(.knn, X: inputs, labels: expected)
+        T.expect(curve.map(\.n) == [2, 3, 5], "unexpected learning-curve points \(curve.map(\.n))")
+        // All zone inputs are identical, so half the balanced tap samples must be wrong;
+        // noise is easy to identify and would incorrectly raise an all-class score.
+        T.expect(curve.allSatisfy { abs($0.accuracy - 0.5) < 1e-9 }, "noise inflated learning curve: \(curve)")
+    }
+
+    T.run("no scorable taps produces no accuracy or learning curve") {
+        let inputs = Array(repeating: [0.0, 0.0], count: 5)
+        let expected = Array(repeating: noiseLabel, count: inputs.count)
+        let report = Evaluator.evaluate(X: inputs, labels: expected, grid: Grid(rows: 2, cols: 2))
+        T.expect(report.scores.allSatisfy { $0.accuracy.isEmpty } && report.learning.isEmpty && report.confusion == nil,
+                 "noise-only data produced a misleading accuracy")
+        T.expect(report.best == .logreg && Evaluator.learningCurve(.knn, X: inputs, labels: expected).isEmpty,
+                 "noise-only data did not use the safe model fallback")
+    }
+
     T.run("layout mappings for 2×2, 2×3 and 3×3") {
         let g33 = Layouts.all(for: Grid(rows: 3, cols: 3))
         T.expect(g33.map(\.0) == ["Full grid", "Columns", "Left / right", "Rows", "Top / bottom", "Corners"], "3×3 layouts \(g33.map(\.0))")

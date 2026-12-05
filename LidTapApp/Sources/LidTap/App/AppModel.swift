@@ -15,6 +15,9 @@ struct TapRecord: Identifiable, Equatable {
     let detail: String
     let peakG: Double
     let peakA: Double
+    var impact: Double = 0
+    var strength: Double = 0
+    var strengthUsesImpact = false
     let lid: Int?
     let gyro: [[Double]]
 
@@ -23,11 +26,24 @@ struct TapRecord: Identifiable, Equatable {
 
 struct SensorStatus: Equatable {
     var rate: Double = 0
+    var accelRate: Double = 0
     var lid: Int?
     var noise: Double = 0
     var threshold: Double = 0
+    var impactNoise: Double = 0
+    var impactThreshold: Double = 0
     var error: String?
     var accessibility = false
+
+    var motionStreaming: Bool { rate > 500 && accelRate > 500 && error == nil }
+    var motionDetail: String {
+        if let error { return error }
+        if motionStreaming { return String(format: "Gyroscope %.0f Hz, accelerometer %.0f Hz", rate, accelRate) }
+        if rate <= 0 && accelRate > 0 { return "Waiting for gyroscope data. LidTap will retry if the stream does not start." }
+        if accelRate <= 0 && rate > 0 { return "Waiting for accelerometer data. LidTap will retry if the stream does not start." }
+        if rate <= 0 && accelRate <= 0 { return "Waiting for motion sensor data. LidTap will retry if the streams do not start." }
+        return String(format: "Sensor streams are slow: gyroscope %.0f Hz, accelerometer %.0f Hz.", rate, accelRate)
+    }
 }
 
 struct CalibrationState: Equatable {
@@ -41,7 +57,7 @@ struct CalibrationState: Equatable {
     var phase: Phase = .taps
     var flash: Flash?
     var flashID = 0
-    /// Strength of the most recent tap during calibration (deg/s), for the coaching meter.
+    /// Strength of the most recent tap during calibration, for the coaching meter.
     var lastStrength: Double?
     var strengthID = 0
     /// Samples this calibration counted toward the sequence, newest last (Undo removes these).
@@ -111,6 +127,7 @@ final class AppModel {
     @ObservationIgnored let store: Store
     @ObservationIgnored private var model: ZoneModel?
     @ObservationIgnored private var features: [Int: [Double]] = [:]  // sample id -> features
+    @ObservationIgnored private var strengths: [Int: Double] = [:]  // sample id -> combined tap strength
     @ObservationIgnored private var nextSampleID = 1
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var statusTimer: Timer?
@@ -196,11 +213,12 @@ final class AppModel {
 
     private func refreshStatus() {
         let d = detector.currentStatus()
-        var s = SensorStatus(rate: d.gyroRate, lid: imu.lidAngle, noise: d.noise, threshold: d.threshold,
+        var s = SensorStatus(rate: d.gyroRate, accelRate: d.accelRate, lid: imu.lidAngle, noise: d.noise, threshold: d.threshold,
+                             impactNoise: d.impactNoise * 1000, impactThreshold: d.impactThreshold * 1000,
                              error: imu.error, accessibility: status.accessibility)
         s.accessibility = Permissions.accessibility
-        if s.rate > 500 && status.rate <= 500 { Log.sensor.notice("Motion sensor streaming at \(Int(s.rate)) Hz, lid \(s.lid ?? -1)") }
-        if s.rate < 50 && status.rate >= 50 { Log.sensor.error("Motion sensor stopped streaming") }
+        if s.motionStreaming && !status.motionStreaming { Log.sensor.notice("Motion sensors streaming (gyro \(Int(s.rate)) Hz, accel \(Int(s.accelRate)) Hz), lid \(s.lid ?? -1)") }
+        if (s.rate < 50 && status.rate >= 50) || (s.accelRate < 50 && status.accelRate >= 50) { Log.sensor.error("Motion sensor stream stopped") }
         if let e = s.error, e != status.error { Log.sensor.error("Sensor error: \(e, privacy: .public)") }
         if s.accessibility != status.accessibility { Log.app.notice("Accessibility \(s.accessibility ? "granted" : "not granted", privacy: .public)") }
         if s != status { status = s }
@@ -214,7 +232,9 @@ final class AppModel {
         let acc: Double = accuracy ?? -1
         var info: [String: Any] = [
             "pid": ProcessInfo.processInfo.processIdentifier, "time": Date().timeIntervalSince1970,
-            "rate": status.rate.rounded(), "lid": status.lid ?? -1, "noise": status.noise, "threshold": status.threshold,
+            "rate": status.rate.rounded(), "accelRate": status.accelRate.rounded(), "sensorError": status.error ?? "",
+            "lid": status.lid ?? -1, "noise": status.noise, "threshold": status.threshold,
+            "impactNoise": status.impactNoise, "impactThreshold": status.impactThreshold,
             "accessibility": status.accessibility, "enabled": config.enabled, "trained": isTrained,
             "model": modelName, "accuracy": acc, "grid": grid.title,
             "samples": dataset.samples.count, "guardActive": privacyGuard.isActive,
@@ -222,7 +242,10 @@ final class AppModel {
             "profile": config.activeProfile?.name ?? "", "profiles": config.profiles.count,
         ]
         info["recent"] = recent.prefix(10).map { ["id": $0.id, "outcome": "\($0.outcome)", "label": $0.label ?? "", "detail": $0.detail,
-                                                  "peak": ($0.peakG * 10).rounded() / 10] as [String: Any] }
+                                                  "peak": ($0.peakG * 10).rounded() / 10,
+                                                  "impact": ($0.impact * 10000).rounded() / 10,
+                                                  "strength": ($0.strength * 10).rounded() / 10,
+                                                  "strengthUnit": $0.strengthUsesImpact ? "combined" : "°/s"] as [String: Any] }
         if let r = lastRecord {
             info["last"] = ["id": r.id, "outcome": "\(r.outcome)", "label": r.label ?? "", "detail": r.detail,
                             "confidence": r.confidence ?? -1]
@@ -275,14 +298,24 @@ final class AppModel {
     // MARK: Taps
 
     func handle(_ event: TapEvent) {
-        tapFlash = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.tapFlash = false }
+        let impact = event.impact
+        let automatic = config.autoTapStrength
+        let strength = automatic ? TapStrength.strength(twist: event.peakG, impact: impact) : event.peakG
+        let strengthDescription = automatic ? String(format: "strength %.1f", strength) : String(format: "twist %.1f °/s", strength)
         func record(_ outcome: TapRecord.Outcome, _ label: String?, _ confidence: Double?, _ detail: String, gateDetail: String? = nil) {
             let why = gateDetail ?? event.gateDetail
-            Log.sensor.notice("Tap \(event.id): \(String(format: "%.1f", event.peakG), privacy: .public) °/s, \("\(outcome)", privacy: .public) \(label ?? "-", privacy: .public) \(detail, privacy: .public)\(why.map { " [" + $0 + "]" } ?? "", privacy: .public)")
+            Log.sensor.notice("Tap \(event.id): \(strengthDescription, privacy: .public) \(String(format: "(twist %.1f °/s, jolt %.1f mg)", event.peakG, impact * 1000), privacy: .public), \("\(outcome)", privacy: .public) \(label ?? "-", privacy: .public) \(detail, privacy: .public)\(why.map { " [" + $0 + "]" } ?? "", privacy: .public)")
             recent.insert(TapRecord(id: event.id, date: event.date, outcome: outcome, label: label, confidence: confidence,
-                                    detail: detail, peakG: event.peakG, peakA: event.peakA, lid: event.lid, gyro: event.g), at: 0)
+                                    detail: detail, peakG: event.peakG, peakA: event.peakA, impact: impact, strength: strength,
+                                    strengthUsesImpact: automatic, lid: event.lid, gyro: event.g), at: 0)
             if recent.count > 50 { recent.removeLast(recent.count - 50) }
+        }
+
+        // Classification uses both sensor windows. Do not learn or act on incomplete data while the
+        // reader is retrying a missing stream.
+        if let error = imu.error {
+            record(.ignored, nil, nil, "Motion sensor unavailable: \(error)")
+            return
         }
 
         var noiseRecording = false
@@ -294,20 +327,23 @@ final class AppModel {
             if calibration?.phase == .taps { flash(.ignored(reason)) }
             return
         }
+        tapFlash = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.tapFlash = false }
 
         if var cal = calibration {
             switch cal.phase {
             case .taps:
                 guard let label = cal.target else { return }
-                cal.lastStrength = event.peakG
+                cal.lastStrength = strength
                 cal.strengthID += 1
                 // Count only crisp taps: a soft tap barely above the sensor's background motion teaches the wrong
                 // thing. It is still kept (unused) as evidence of how hard taps land on this Mac.
-                let limit = config.autoTapStrength ? TapStrength.learned(from: zoneStrengths + [event.peakG]) : config.minTapStrength
                 let id = addSample(event, label: label)
-                if event.peakG < limit {
+                let limit = minTapStrength
+                if strength < limit {
                     calibration = cal
-                    record(.ignored, nil, nil, String(format: "Too soft (%.1f °/s, this Mac needs %.1f)", event.peakG, limit))
+                    let limitDescription = automatic ? String(format: "%.1f", limit) : String(format: "%.1f °/s", limit)
+                    record(.ignored, nil, nil, "Too soft (\(strengthDescription), this Mac needs \(limitDescription))")
                     flash(.ignored("too soft"))
                     return
                 }
@@ -329,8 +365,8 @@ final class AppModel {
         }
 
         guard config.enabled else { return }
-        if event.peakG < minTapStrength {
-            record(.rejected, nil, nil, String(format: "Too soft (%.1f °/s). Tap a little crisper", event.peakG))
+        if strength < minTapStrength {
+            record(.rejected, nil, nil, "Too soft (\(strengthDescription)). Tap a little crisper")
             return
         }
         guard let model else {
@@ -419,6 +455,7 @@ final class AppModel {
                           a: event.a.map { $0.map { ($0 * 10000).rounded() / 10000 } })
         nextSampleID += 1
         features[s.id] = Features.extract(g: s.g, a: s.a)
+        strengths[s.id] = TapStrength.strength(twist: s.peakG, impact: TapStrength.impact(s.a))
         dataset.samples.append(s)
         scheduleSave()
         return s.id
@@ -447,12 +484,15 @@ final class AppModel {
     func startCalibration(grid newGrid: Grid? = nil, perZone: Int = 15, block: Int = 5) {
         let target = newGrid ?? dataset.grid
         if target != dataset.grid {
+            let actionsWereDisabled = !config.actions.isEmpty && config.actions.values.allSatisfy { $0.kind == .none }
             dataset.samples.removeAll { $0.label != noiseLabel }
             dataset.grid = target
             report = nil
             model = nil
             activeKind = nil
-            config.actions = ZoneAction.defaults(for: target)
+            config.actions = actionsWereDisabled
+                ? Dictionary(uniqueKeysWithValues: (0..<target.count).map { (zoneLabel($0), ZoneAction()) })
+                : ZoneAction.defaults(for: target)
             scheduleSave()
         }
         var need: [String: Int] = [:]
@@ -533,13 +573,31 @@ final class AppModel {
     func count(for label: String) -> Int { dataset.count(label) }
 
     /// The weakest tap LidTap records or acts on: learned from this Mac's taps (`TapStrength`), or set by hand.
-    var minTapStrength: Double { config.autoTapStrength ? TapStrength.learned(from: zoneStrengths) : config.minTapStrength }
-    private var zoneStrengths: [Double] { dataset.samples.compactMap { $0.label == noiseLabel ? nil : $0.peakG } }
+    var minTapStrength: Double { config.autoTapStrength ? TapStrength.learned(byZone: zoneStrengths) : config.minTapStrength }
+    private var zoneStrengths: [String: [Double]] {
+        var byZone: [String: [Double]] = [:]
+        for s in dataset.samples where s.label != noiseLabel {
+            byZone[s.label, default: []].append(strength(of: s))
+        }
+        return byZone
+    }
+
+    private func strength(of sample: TapSample) -> Double {
+        strengths[sample.id] ?? TapStrength.strength(twist: sample.peakG, impact: TapStrength.impact(sample.a))
+    }
 
     /// Recorded taps strong enough to learn from (bumps always count: they teach what isn't a tap).
     private func usable() -> (TapSample) -> Bool {
         let limit = minTapStrength
-        return { $0.label == noiseLabel || $0.peakG >= limit }
+        let cached = strengths
+        let automatic = config.autoTapStrength
+        return { sample in
+            guard sample.label != noiseLabel else { return true }
+            let strength = automatic
+                ? (cached[sample.id] ?? TapStrength.strength(twist: sample.peakG, impact: TapStrength.impact(sample.a)))
+                : sample.peakG
+            return strength >= limit
+        }
     }
     func usableCount(for label: String) -> Int {
         let ok = usable()
@@ -629,7 +687,11 @@ final class AppModel {
     private func loadDataset(profile id: String) {
         dataset = store.loadDataset(profile: id)
         features = [:]
-        for s in dataset.samples { features[s.id] = Features.extract(g: s.g, a: s.a) }
+        strengths = [:]
+        for s in dataset.samples {
+            features[s.id] = Features.extract(g: s.g, a: s.a)
+            strengths[s.id] = TapStrength.strength(twist: s.peakG, impact: TapStrength.impact(s.a))
+        }
         nextSampleID = (dataset.samples.map(\.id).max() ?? 0) + 1
     }
 

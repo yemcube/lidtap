@@ -13,6 +13,10 @@ Compiles with `swiftc`, assembles `build/LidTap.app` with its icon, signs it ad 
 `~/Applications/LidTap.app`. `--no-install` skips the install. The script works around a broken
 Command Line Tools 26.1 install (a stray `module.modulemap`) with a VFS overlay; it touches no system files.
 
+Open `~/Applications/LidTap.app` to start the installed app. For a non-install build, run
+`scripts/build.sh --no-install` and open `build/LidTap.app`. Quit the installed copy first: both
+builds use the same app identity and settings, and macOS may require Accessibility permission again.
+
 ## Zone actions
 
 Desktop Left / Right · New Note · Play/Pause · Next / Previous Track · Volume Up / Down · Mute Sound ·
@@ -37,7 +41,7 @@ The build is ad-hoc signed, so after each rebuild macOS may need Accessibility s
 | Path | Role |
 |---|---|
 | `Sources/LidTap/Core/IMUReader.swift` | IOKit access to the IMU (~800 Hz) and lid-angle sensor |
-| `Sources/LidTap/Core/TapDetector.swift` | High-pass, adaptive gyro trigger, 200 ms tap windows, input/lid gates |
+| `Sources/LidTap/Core/TapDetector.swift` | Adaptive gyro and acceleration-impact triggers, 200 ms tap windows, input/lid gates |
 | `Sources/LidTap/Core/Features.swift` | 70 tap features, identical to the Python prototype |
 | `Sources/LidTap/Core/Classifiers.swift`, `ZoneModel.swift` | Logistic regression, kNN, nearest centroid; cross-validation; open-set rejection |
 | `Sources/LidTap/Core/Store.swift` | Config and dataset in `~/Library/Application Support/LidTap` (added profiles' taps in `profiles/<id>.json`) |

@@ -98,7 +98,7 @@ func percentile(_ values: [Double], _ q: Double) -> Double {
 
 struct ModelScore: Identifiable, Equatable {
     var kind: ModelKind
-    var accuracy: [String: Double]  // layout name -> cross-validated accuracy
+    var accuracy: [String: Double]  // layout name -> cross-validated accuracy for taps only
     var id: ModelKind { kind }
 }
 
@@ -146,6 +146,15 @@ enum Layouts {
 }
 
 enum Evaluator {
+    /// Fraction of actual taps assigned to their expected zone. Noise remains in the model
+    /// and can be predicted for a tap, but its own correct predictions do not inflate this score.
+    private static func tapAccuracy(_ predicted: [String], labels: [String]) -> Double? {
+        guard predicted.count == labels.count else { return nil }
+        let taps = labels.indices.filter { labels[$0] != noiseLabel }
+        guard !taps.isEmpty else { return nil }
+        return Double(taps.filter { predicted[$0] == labels[$0] }.count) / Double(taps.count)
+    }
+
     /// Stratified k-fold predictions (k = min(5, smallest class)), or nil if any class has < 2 samples.
     static func crossValidate(_ kind: ModelKind, X: [[Double]], labels: [String], augmented: [[[Double]]]? = nil) -> [String]? {
         var byClass: [String: [Int]] = [:]
@@ -168,6 +177,7 @@ enum Evaluator {
     }
 
     static func learningCurve(_ kind: ModelKind, X: [[Double]], labels: [String], augmented: [[[Double]]]? = nil, repeats: Int = 4) -> [(n: Int, accuracy: Double)] {
+        guard repeats > 0, labels.contains(where: { $0 != noiseLabel }) else { return [] }
         var byClass: [String: [Int]] = [:]
         for (i, l) in labels.enumerated() { byClass[l, default: []].append(i) }
         let smallest = byClass.values.map(\.count).min() ?? 0
@@ -184,9 +194,9 @@ enum Evaluator {
                 }
                 let pred = fitPredict(kind, X: train.map { X[$0] }, labels: train.map { labels[$0] }, test: test.map { X[$0] },
                                       augmented: augmented.map { aug in train.map { aug[$0] } })
-                accs.append(Double(zip(pred, test).filter { $0 == labels[$1] }.count) / Double(test.count))
+                if let accuracy = tapAccuracy(pred, labels: test.map { labels[$0] }) { accs.append(accuracy) }
             }
-            out.append((n, accs.reduce(0, +) / Double(accs.count)))
+            if !accs.isEmpty { out.append((n, accs.reduce(0, +) / Double(accs.count))) }
         }
         return out
     }
@@ -195,6 +205,8 @@ enum Evaluator {
     static func evaluate(X: [[Double]], labels: [String], grid: Grid, augmented: [[[Double]]]? = nil) -> ModelReport {
         let layouts = Layouts.all(for: grid)
         var scores: [ModelScore] = []
+        // Preserve the existing model-selection policy, which also rewards identifying noise.
+        var selectionAccuracy: [ModelKind: Double] = [:]
         var fullPreds: [ModelKind: [String]] = [:]
         for kind in ModelKind.allCases {
             var acc: [String: Double] = [:]
@@ -202,14 +214,17 @@ enum Evaluator {
                 let keep = labels.indices.filter { map(labels[$0]) != nil }
                 let mapped = keep.map { map(labels[$0])! }
                 if let p = crossValidate(kind, X: keep.map { X[$0] }, labels: mapped, augmented: augmented.map { aug in keep.map { aug[$0] } }) {
-                    acc[name] = Double(zip(p, mapped).filter { $0 == $1 }.count) / Double(mapped.count)
-                    if name == Layouts.full { fullPreds[kind] = p }
+                    if let accuracy = tapAccuracy(p, labels: mapped) { acc[name] = accuracy }
+                    if name == Layouts.full {
+                        fullPreds[kind] = p
+                        selectionAccuracy[kind] = Double(zip(p, mapped).filter { $0 == $1 }.count) / Double(mapped.count)
+                    }
                 }
             }
             scores.append(ModelScore(kind: kind, accuracy: acc))
         }
         // Ties go to the earlier kind in ModelKind.allCases (logistic regression first).
-        let best = scores.max { ($0.accuracy[Layouts.full] ?? -1) < ($1.accuracy[Layouts.full] ?? -1) }?.kind ?? .logreg
+        let best = ModelKind.allCases.max { (selectionAccuracy[$0] ?? -1) < (selectionAccuracy[$1] ?? -1) } ?? .logreg
         let ordered = Array(Set(labels)).sorted { a, b in
             if (a == noiseLabel) != (b == noiseLabel) { return b == noiseLabel }
             return (zoneIndex(a) ?? 0) < (zoneIndex(b) ?? 0)

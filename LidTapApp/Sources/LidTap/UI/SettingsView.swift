@@ -291,14 +291,16 @@ private struct TrainingPane: View {
         Form {
             Section {
                 LabeledContent("Accuracy") {
-                    Text(app.accuracy.map { "\(Int(($0 * 100).rounded()))% of taps land in the right zone" } ?? "Not trained yet")
+                    Text(app.accuracy.map { "\(Int(($0 * 100).rounded()))% of recorded taps matched their zone in validation" } ?? "Not trained yet")
                         .foregroundStyle(app.accuracy == nil ? .secondary : .primary)
                 }
                 LabeledContent("Recorded") {
                     VStack(alignment: .trailing, spacing: 1) {
                         Text("\(app.dataset.zoneTapCount - app.softTapCount) taps, \(app.count(for: noiseLabel)) bumps")
                         if app.softTapCount > 0 {
-                            Text(String(format: "%d softer than %.1f °/s, not used", app.softTapCount, app.minTapStrength))
+                            Text(app.config.autoTapStrength
+                                 ? String(format: "%d below strength %.1f, not used", app.softTapCount, app.minTapStrength)
+                                 : String(format: "%d below %.1f °/s twist, not used", app.softTapCount, app.minTapStrength))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -308,6 +310,8 @@ private struct TrainingPane: View {
                     Divider()
                     ForEach(ModelKind.allCases) { Text($0.title).tag($0.rawValue) }
                 }
+                Text("Automatic selection also considers how well the recogniser identifies bumps.")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent {
                     HStack {
                         Slider(value: snapped($app.config.minConfidence, 0.05), in: 0.3...0.95)
@@ -500,12 +504,13 @@ private struct DetectionPane: View {
                 Text("Live motion")
             } footer: {
                 HStack(spacing: 14) {
-                    Text(String(format: "%.0f Hz", app.status.rate))
+                    Text(String(format: "Gyro %.0f, accel %.0f Hz", app.status.rate, app.status.accelRate))
                     Text(String(format: "Noise %.2f °/s", app.status.noise))
                     Text(String(format: "Trigger %.2f °/s", app.status.threshold))
+                    Text(String(format: "Impact %.1f / %.1f mg", app.status.impactNoise, app.status.impactThreshold))
                     if let lid = app.status.lid { Text("Lid \(lid)°") }
                     Spacer()
-                    Text("A tap fires when the line crosses the dashed trigger.")
+                    Text("A tap fires when twist or impact crosses the trigger.")
                 }
                 .monospacedDigit()
             }
@@ -513,13 +518,15 @@ private struct DetectionPane: View {
             Section("Sensitivity") {
                 Toggle(isOn: $app.config.autoTapStrength) {
                     Text("Learn tap strength from my taps")
-                    Text(String(format: "Softer taps than %.1f °/s are not recorded or acted on. A screen tap moves a larger, heavier MacBook less, so LidTap sets this from your own calibration taps", app.minTapStrength))
+                    Text(app.config.autoTapStrength
+                         ? String(format: "Taps below strength %.1f are not counted or acted on. LidTap learns the limit from your calibration taps, including the softer zones.", app.minTapStrength)
+                         : String(format: "Taps below %.1f °/s of twist are not counted or acted on. Enable this to learn the limit from your calibration taps.", app.minTapStrength))
                 }
                 if !app.config.autoTapStrength {
-                    slider("Minimum tap strength", "Lower it if crisp taps are refused as too soft", $app.config.minTapStrength, 0.5...10, 0.1) { String(format: "%.1f °/s", $0) }
+                    slider("Minimum tap strength", "Uses gyro twist only. Lower it if crisp taps are refused as too soft.", $app.config.minTapStrength, 0.5...10, 0.1) { String(format: "%.1f °/s", $0) }
                 }
                 slider("Trigger", "How far above the resting noise a tap must rise", $app.config.detector.k, 2...15, 0.5) { String(format: "%.1f× noise", $0) }
-                slider("Minimum", "Raise if bumps register as taps. Lower if gentle taps are missed", $app.config.detector.minThreshold, 0.2...20, 0.1) { String(format: "%.1f °/s", $0) }
+                slider("Minimum", "Raise if bumps register as taps. Lower if gentle taps are missed; the impact trigger changes with it.", $app.config.detector.minThreshold, 0.2...20, 0.1) { String(format: "%.1f °/s", $0) }
                 slider("Gap between taps", "Shorter allows quicker repeat taps", $app.config.detector.refractory, 0.15...1, 0.05) { String(format: "%.2f s", $0) }
                 slider("Pause after typing", "Taps this soon after a key, click or scroll are ignored", $app.config.detector.gateSeconds, 0...1, 0.05) { String(format: "%.2f s", $0) }
                 Toggle(isOn: $app.config.detector.gating) {
@@ -571,15 +578,15 @@ private struct PermissionsPane: View {
         Form {
             Section {
                 row("Motion sensor", "gyroscope",
-                    ok: app.status.rate > 500,
-                    detail: app.status.error ?? (app.status.rate > 500 ? String(format: "Streaming at %.0f Hz", app.status.rate) : "Not streaming yet. If it stays this way, allow Input Monitoring."),
+                    ok: app.status.motionStreaming,
+                    detail: app.status.motionDetail,
                     button: nil)
                 row("Accessibility", "accessibility",
                     ok: app.status.accessibility,
                     detail: "To switch desktops, control music, start a note and turn meeting cameras off.",
                     button: ("Allow…", { Permissions.requestAccessibility(); Permissions.openPrivacyPane("Privacy_Accessibility") }))
                 row("Input Monitoring", "keyboard",
-                    ok: app.status.rate > 500,
+                    ok: app.input.seesKeys,
                     detail: "Some Macs need it before the motion sensor streams.",
                     button: ("Open…", { Permissions.openPrivacyPane("Privacy_ListenEvent") }))
                 row("Automation", "safari",

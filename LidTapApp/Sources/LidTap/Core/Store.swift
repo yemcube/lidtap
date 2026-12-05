@@ -33,7 +33,7 @@ struct AppConfig: Codable, Equatable {
     var minConfidence = 0.6
     /// Learn the weakest usable tap from this Mac's own taps (see `TapStrength`) instead of `minTapStrength`.
     var autoTapStrength = true
-    /// Weakest tap (peak twist, deg/s) LidTap records or acts on when `autoTapStrength` is off.
+    /// Weakest peak gyro twist in degrees per second when `autoTapStrength` is off.
     var minTapStrength = 3.5
     var modelChoice: String = "auto"  // "auto" or a ModelKind raw value
     var actions: [String: ZoneAction] = [:]

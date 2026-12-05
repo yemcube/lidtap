@@ -13,6 +13,58 @@ enum MachClock {
     static func now() -> Double { Double(mach_absolute_time()) * tick }
 }
 
+/// Tracks both streams independently so one active sensor cannot hide a stalled one.
+/// All times are on the sensor thread's monotonic clock.
+struct SensorStreamWatchdog {
+    private var lastAccel: Double
+    private var lastGyro: Double
+    private var lastReopen: Double
+
+    init(now: Double) {
+        lastAccel = now
+        lastGyro = now
+        lastReopen = now
+    }
+
+    mutating func received(_ kind: IMUReader.Kind, at time: Double) {
+        switch kind {
+        case .accel: lastAccel = max(lastAccel, time)
+        case .gyro: lastGyro = max(lastGyro, time)
+        }
+    }
+
+    private func unavailable(at now: Double) -> [IMUReader.Kind] {
+        var result: [IMUReader.Kind] = []
+        if now - lastAccel > 2.5 { result.append(.accel) }
+        if now - lastGyro > 2.5 { result.append(.gyro) }
+        return result
+    }
+
+    func stalled(at now: Double) -> [IMUReader.Kind] {
+        guard now - lastReopen > 5 else { return [] }
+        return unavailable(at: now)
+    }
+
+    /// Opening a device is not enough: reports from both streams must also be recent.
+    func streamError(at now: Double, accelOpened: Bool, gyroOpened: Bool) -> String? {
+        let missing = unavailable(at: now)
+        return IMUReader.unavailableStreamsError(accel: accelOpened && !missing.contains(.accel),
+                                                 gyro: gyroOpened && !missing.contains(.gyro))
+    }
+
+    /// Cap retries without treating a successful reopen as a new report.
+    mutating func reopened(at now: Double) {
+        lastReopen = now
+    }
+
+    /// Test hook matching IMUReader.simulateStall().
+    mutating func simulateStall(at now: Double) {
+        lastAccel = now - 10
+        lastGyro = now - 10
+        lastReopen = now - 10
+    }
+}
+
 /// Reads the undocumented Bosch IMU and lid-angle sensor on Apple Silicon MacBooks.
 ///
 /// The IMU sits on the logic board (in the base) and appears as `AppleSPUHIDDevice` services:
@@ -21,6 +73,20 @@ enum MachClock {
 /// `AppleSPUHIDDriver` services are woken. The lid sensor is usage page 0x20 / usage 0x8A.
 final class IMUReader {
     enum Kind { case accel, gyro }
+
+    /// A device can be present but unavailable to this process, so don't claim a missing
+    /// stream necessarily means unsupported hardware or denied permission.
+    static func unavailableStreamsError(accel: Bool, gyro: Bool) -> String? {
+        switch (accel, gyro) {
+        case (true, true): return nil
+        case (false, true):
+            return "Accelerometer unavailable. LidTap will retry; if this continues, check Input Monitoring."
+        case (true, false):
+            return "Gyroscope unavailable. LidTap will retry; if this continues, check Input Monitoring."
+        case (false, false):
+            return "Motion sensors unavailable. Check that this Mac has a supported motion sensor and, if needed, allow Input Monitoring. LidTap will retry."
+        }
+    }
 
     /// Called on the sensor thread for every report.
     var onSample: ((Kind, Double, SIMD3<Double>) -> Void)?
@@ -40,7 +106,7 @@ final class IMUReader {
     private var _reopens = 0
     private var _reopenRequested = false
     private var _stallRequested = false
-    private var lastSample = 0.0  // sensor thread only
+    private var watchdog = SensorStreamWatchdog(now: 0)  // sensor thread only
     private var devices: [IOHIDDevice] = []
 
     /// Ask the sensor thread to close and reopen the devices (used by tests; the watchdog does it on stalls).
@@ -71,24 +137,25 @@ final class IMUReader {
             Log.sensor.error("\(String(describing: error), privacy: .public)")
         }
         var buf = [UInt8](repeating: 0, count: 8)
-        var lastReopen = MachClock.now()
-        lastSample = MachClock.now()
+        watchdog = SensorStreamWatchdog(now: MachClock.now())
         while true {
             // With no devices scheduled the run loop returns at once, so pace the loop ourselves.
             if devices.isEmpty { Thread.sleep(forTimeInterval: 0.05) } else { CFRunLoopRunInMode(.defaultMode, 0.05, false) }
             // Watchdog: reports can stop after sleep/wake or if another process powers the sensor down.
             let now = MachClock.now()
             if lock.withLock({ () -> Bool in defer { _stallRequested = false }; return _stallRequested }) {
-                lastSample = now - 10
-                lastReopen = now - 10
+                watchdog.simulateStall(at: now)
             }
             let requested = lock.withLock { () -> Bool in defer { _reopenRequested = false }; return _reopenRequested }
-            if requested || (now - lastSample > 2.5 && now - lastReopen > 5) {
-                let reason = requested ? "requested" : "no data for \(Int(now - lastSample)) s"
+            let stalled = watchdog.stalled(at: now)
+            if requested || !stalled.isEmpty {
+                let reason = requested ? "requested" : "no \(stalled.map { String(describing: $0) }.joined(separator: "/")) data"
                 Log.sensor.notice("Reopening motion sensor (\(reason, privacy: .public))")
-                lastReopen = now
                 reopen()
+                watchdog.reopened(at: MachClock.now())
             }
+            let streamError = watchdog.streamError(at: MachClock.now(), accelOpened: foundAccel, gyroOpened: foundGyro)
+            lock.withLock { _error = streamError }
             if let lid = lidDevice {
                 var len: CFIndex = 8
                 if IOHIDDeviceGetReport(lid, kIOHIDReportTypeFeature, 1, &buf, &len) == kIOReturnSuccess, len >= 3 {
@@ -133,11 +200,17 @@ final class IMUReader {
             if (kind == .accel && foundAccel) || (kind == .gyro && foundGyro) { continue }
             guard let dev = IOHIDDeviceCreate(kCFAllocatorDefault, service),
                   IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { continue }
-            let report = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+            let index = devices.count
+            let report: UnsafeMutablePointer<UInt8>
+            if index < reportBuffers.count {
+                report = reportBuffers[index]
+            } else {
+                report = .allocate(capacity: 4096)
+                reportBuffers.append(report)
+            }
             let box = CallbackBox(reader: self, kind: kind)
             keep += [box]
             devices.append(dev)
-            reportBuffers.append(report)
             IOHIDDeviceRegisterInputReportWithTimeStampCallback(dev, report, 4096, { context, _, _, _, _, report, length, timestamp in
                 guard let context, length == 22 else { return }
                 let box = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
@@ -148,21 +221,22 @@ final class IMUReader {
                 }
                 guard let reader = box.reader else { return }
                 let t = Double(timestamp) * MachClock.tick
-                reader.lastSample = t
+                reader.watchdog.received(box.kind, at: t)
                 reader.onSample?(box.kind, t, SIMD3(q16(6), q16(10), q16(14)))
             }, Unmanaged.passUnretained(box).toOpaque())
             IOHIDDeviceScheduleWithRunLoop(dev, loop!, CFRunLoopMode.defaultMode.rawValue)
             if kind == .accel { foundAccel = true } else { foundGyro = true }
         }
-        if !foundAccel && !foundGyro {
-            throw OpenError(description: "No motion sensor found. LidTap needs an M2-or-later MacBook, or an M1 Pro/Max.")
+        if let message = Self.unavailableStreamsError(accel: foundAccel, gyro: foundGyro) {
+            // A successfully opened stream stays scheduled; the watchdog retries the missing one.
+            throw OpenError(description: message)
         }
     }
 
     private func reopen() {
         let loop = CFRunLoopGetCurrent()!
-        for dev in devices {
-            IOHIDDeviceRegisterInputReportWithTimeStampCallback(dev, reportBuffers[0], 4096, nil, nil)
+        for (dev, buffer) in zip(devices, reportBuffers) {
+            IOHIDDeviceRegisterInputReportWithTimeStampCallback(dev, buffer, 4096, nil, nil)
             IOHIDDeviceUnscheduleFromRunLoop(dev, loop, CFRunLoopMode.defaultMode.rawValue)
             IOHIDDeviceClose(dev, IOOptionBits(kIOHIDOptionsTypeNone))
         }
@@ -174,10 +248,9 @@ final class IMUReader {
         foundGyro = false
         foundLid = false
         lock.withLock { _reopens += 1 }
-        // Report buffers stay allocated: the old devices may still reference them until they are released.
+        // Keep the two buffers allocated and reuse them after the old devices are closed and unscheduled.
         do {
             try open()
-            lock.withLock { _error = nil }
         } catch {
             lock.withLock { _error = "\(error)" }
         }
